@@ -114,6 +114,30 @@ python -m scripts.fignews.train_baseline `
 Existing task output directories are not overwritten unless `--overwrite` is
 explicitly supplied. Prefer a new output root for policy experiments.
 
+Class weighting and per-label decision thresholds can be varied in separate
+validation experiments. The defaults (`--class-weight-power 1` and no
+thresholds) preserve the reference decision policy. A power of `0` disables
+balancing; `0.5` gives intermediate weights. A per-label multiplier changes
+one class weight after applying that power. For example:
+
+```powershell
+python -m scripts.fignews.train_baseline `
+  --task bias `
+  --text-representation english_translation `
+  --class-weight-power 0.5 `
+  --class-weight-multiplier "biased against israel=0.75" `
+  --min-class-probability "biased against israel=0.4" `
+  --output-root <new-output-directory>
+```
+
+Repeat `--min-class-probability` for other labels. A label below its threshold
+is replaced by the highest-probability eligible label; if none qualify, the
+original highest-probability label wins. No new output tag is introduced.
+Candidate selection applies the same decision policy to validation rows.
+`selection_results.csv` records validation macro F1 and accuracy; the saved
+model applies the thresholds when loaded. Keep a separate output directory for
+each setting and select using validation metrics, not IAA test scores.
+
 To run the reference and consensus-only policies side by side:
 
 ```powershell

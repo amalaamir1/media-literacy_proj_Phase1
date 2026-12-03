@@ -86,6 +86,9 @@ class BaselineConfig:
     c_values: tuple[float, ...] = (0.5, 1.0, 2.0)
     ngram_ranges: tuple[tuple[int, int], ...] = ((1, 1), (1, 2))
     eligible_evidence_tiers: tuple[str, ...] = DEFAULT_ELIGIBLE_EVIDENCE_TIERS
+    class_weight_power: float = 1.0
+    class_weight_multipliers: tuple[tuple[str, float], ...] = ()
+    min_class_probabilities: tuple[tuple[str, float], ...] = ()
     calibration_method: CalibrationMethod = "none"
     calibration_cv: int = 5
     calibration_bins: int = 10
@@ -287,6 +290,7 @@ def _make_pipeline(
     *,
     c_value: float,
     ngram_range: tuple[int, int],
+    class_weight: str | dict[str, float] | None,
 ) -> Pipeline:
     return Pipeline(
         steps=[
@@ -304,7 +308,7 @@ def _make_pipeline(
                 "classifier",
                 LogisticRegression(
                     C=c_value,
-                    class_weight="balanced",
+                    class_weight=class_weight,
                     max_iter=config.max_iter,
                     random_state=config.random_seed,
                     solver="lbfgs",
@@ -312,6 +316,81 @@ def _make_pipeline(
             ),
         ]
     )
+
+
+def _class_weight_for_train(
+    train: pd.DataFrame,
+    power: float,
+    multipliers: tuple[tuple[str, float], ...] = (),
+) -> str | dict[str, float] | None:
+    if not np.isfinite(power) or not 0.0 <= power <= 1.0:
+        raise BaselineDataError("class_weight_power must be between 0 and 1")
+    if power == 0.0 and not multipliers:
+        return None
+    if power == 1.0 and not multipliers:
+        return "balanced"
+    counts = train["consensus_label"].value_counts()
+    standard = len(train) / (len(counts) * counts)
+    weights = {str(label): float(weight**power) for label, weight in standard.items()}
+    seen: set[str] = set()
+    for label, multiplier in multipliers:
+        if label not in weights:
+            raise BaselineDataError(f"Unknown class weight label: {label}")
+        if label in seen:
+            raise BaselineDataError(f"Duplicate class weight label: {label}")
+        if not np.isfinite(multiplier) or multiplier <= 0:
+            raise BaselineDataError(f"Class weight multiplier for {label} must be positive")
+        weights[label] *= multiplier
+        seen.add(label)
+    return weights
+
+
+def _checked_thresholds(config: BaselineConfig) -> dict[str, float]:
+    allowed = set(TASK_LABEL_ORDER[config.task])
+    thresholds: dict[str, float] = {}
+    for label, probability in config.min_class_probabilities:
+        if label not in allowed:
+            raise BaselineDataError(f"Unknown {config.task} threshold label: {label}")
+        if label in thresholds:
+            raise BaselineDataError(f"Duplicate threshold label: {label}")
+        if not np.isfinite(probability) or not 0.0 <= probability <= 1.0:
+            raise BaselineDataError(f"Threshold for {label} must be between 0 and 1")
+        thresholds[label] = probability
+    return thresholds
+
+
+def _choose_labels(
+    classes: np.ndarray,
+    probabilities: np.ndarray,
+    thresholds: dict[str, float],
+) -> np.ndarray:
+    if not thresholds:
+        return classes[probabilities.argmax(axis=1)]
+    eligible = probabilities.copy()
+    for index, label in enumerate(classes):
+        minimum = thresholds.get(str(label), 0.0)
+        eligible[probabilities[:, index] < minimum, index] = -np.inf
+    no_eligible = ~np.isfinite(eligible).any(axis=1)
+    eligible[no_eligible] = probabilities[no_eligible]
+    return classes[eligible.argmax(axis=1)]
+
+
+@dataclass
+class ThresholdedModel:
+    """Keep the saved model's predictions aligned with its decision policy."""
+
+    estimator: ProbabilityModel
+    thresholds: dict[str, float]
+
+    @property
+    def classes_(self) -> np.ndarray:
+        return self.estimator.classes_
+
+    def predict_proba(self, values: pd.Series) -> np.ndarray:
+        return self.estimator.predict_proba(values)
+
+    def predict(self, values: pd.Series) -> np.ndarray:
+        return _choose_labels(self.classes_, self.predict_proba(values), self.thresholds)
 
 
 def _probability_column(label: str) -> str:
@@ -344,6 +423,10 @@ def _prediction_table(
     result["predicted_label"] = predictions
     result["text_representation"] = config.text_representation
     result["max_class_probability"] = probabilities.max(axis=1)
+    selected_indices = np.asarray([list(classes).index(label) for label in predictions])
+    result["predicted_class_probability"] = probabilities[
+        np.arange(len(predictions)), selected_indices
+    ]
 
     probability_columns: set[str] = set()
     for index, label in enumerate(classes):
@@ -366,7 +449,7 @@ def _expected_calibration_error(
     if bins < 2:
         raise BaselineDataError("calibration_bins must be at least 2")
 
-    confidence = predictions["max_class_probability"].to_numpy(dtype=float)
+    confidence = predictions["predicted_class_probability"].to_numpy(dtype=float)
     correct = (
         predictions["true_label"].to_numpy()
         == predictions["predicted_label"].to_numpy()
@@ -524,6 +607,7 @@ def _fit_final_model(
     selected_ngram: tuple[int, int],
     train: pd.DataFrame,
     selected_model: Pipeline,
+    class_weight: str | dict[str, float] | None,
 ) -> ProbabilityModel:
     if config.calibration_method == "none":
         return selected_model
@@ -546,6 +630,7 @@ def _fit_final_model(
         config,
         c_value=selected_c,
         ngram_range=selected_ngram,
+        class_weight=class_weight,
     )
     calibrated = CalibratedClassifierCV(
         estimator=base_model,
@@ -600,6 +685,10 @@ def run_baseline_experiment(
     validation = frame.loc[frame["split"].eq("validation")].copy()
     test = frame.loc[frame["split"].eq("test")].copy()
     label_order = TASK_LABEL_ORDER[config.task]
+    class_weight = _class_weight_for_train(
+        train, config.class_weight_power, config.class_weight_multipliers
+    )
+    thresholds = _checked_thresholds(config)
 
     selection_rows: list[dict[str, object]] = []
     best_model: Pipeline | None = None
@@ -612,9 +701,18 @@ def run_baseline_experiment(
                 config,
                 c_value=c_value,
                 ngram_range=ngram_range,
+                class_weight=class_weight,
             )
             model.fit(train["model_text"], train["consensus_label"])
-            validation_predicted = model.predict(validation["model_text"])
+            validation_predicted = (
+                _choose_labels(
+                    model.classes_,
+                    model.predict_proba(validation["model_text"]),
+                    thresholds,
+                )
+                if thresholds
+                else model.predict(validation["model_text"])
+            )
             score = float(
                 f1_score(
                     validation["consensus_label"],
@@ -630,6 +728,9 @@ def run_baseline_experiment(
                     "ngram_min": ngram_range[0],
                     "ngram_max": ngram_range[1],
                     "validation_macro_f1": score,
+                    "validation_accuracy": float(
+                        (validation["consensus_label"] == validation_predicted).mean()
+                    ),
                 }
             )
             candidate_key = (c_value, ngram_range)
@@ -650,7 +751,10 @@ def run_baseline_experiment(
         selected_ngram=selected_ngram,
         train=train,
         selected_model=best_model,
+        class_weight=class_weight,
     )
+    if thresholds:
+        final_model = ThresholdedModel(final_model, thresholds)
 
     validation_predictions = _prediction_table(final_model, validation, config)
     validation_metrics, validation_matrix = _evaluate(
@@ -701,6 +805,12 @@ def run_baseline_experiment(
         "ngram_ranges": [list(value) for value in config.ngram_ranges],
         "selected_c": selected_c,
         "selected_ngram_range": list(selected_ngram),
+        "effective_class_weight": class_weight,
+        "decision_rule": (
+            "highest eligible class probability; fall back to argmax if none qualify"
+            if thresholds
+            else "highest class probability"
+        ),
         "input_path": str(input_path.resolve()),
         "input_sha256": _sha256(input_path),
         "created_at_utc": datetime.now(timezone.utc).isoformat(),

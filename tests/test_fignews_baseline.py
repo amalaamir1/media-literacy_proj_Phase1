@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import json
 
+import joblib
+import numpy as np
 import pandas as pd
 import pytest
 
 from modeling.fignews.baseline import (
     BaselineConfig,
     BaselineDataError,
+    _choose_labels,
+    _class_weight_for_train,
     prepare_task_frame,
     run_baseline_experiment,
 )
+from scripts.fignews.train_baseline import parse_multipliers, parse_thresholds
 
 
 def sample_table() -> pd.DataFrame:
@@ -186,3 +191,73 @@ def test_sigmoid_calibration_is_fitted_on_training_data(tmp_path) -> None:
     assert result.calibration_method == "sigmoid"
     assert run_config["calibration_method"] == "sigmoid"
     assert "train only" in run_config["calibration_rule"]
+
+
+def test_class_weight_power_and_threshold_decision() -> None:
+    train = pd.DataFrame({"consensus_label": ["unbiased"] * 8 + ["biased"] * 2})
+    assert _class_weight_for_train(train, 0.0) is None
+    assert _class_weight_for_train(train, 1.0) == "balanced"
+    weights = _class_weight_for_train(train, 0.5)
+    assert isinstance(weights, dict)
+    assert weights["biased"] > weights["unbiased"]
+    adjusted = _class_weight_for_train(train, 0.5, (("biased", 0.5),))
+    assert isinstance(adjusted, dict)
+    assert adjusted["biased"] == weights["biased"] * 0.5
+    with pytest.raises(BaselineDataError, match="between 0 and 1"):
+        _class_weight_for_train(train, 1.1)
+
+    classes = np.array(["biased", "unbiased"])
+    probabilities = np.array([[0.6, 0.4], [0.8, 0.2]])
+    assert _choose_labels(classes, probabilities, {"biased": 0.7}).tolist() == [
+        "unbiased",
+        "biased",
+    ]
+    assert _choose_labels(
+        classes, probabilities, {"biased": 0.9, "unbiased": 0.9}
+    ).tolist() == ["biased", "biased"]
+
+
+def test_threshold_cli_parser_rejects_bad_labels() -> None:
+    assert parse_thresholds(["biased against israel=0.4"]) == (
+        ("biased against israel", 0.4),
+    )
+    with pytest.raises(ValueError, match="Unknown label"):
+        parse_thresholds(["other=0.4"])
+    assert parse_multipliers(["biased against israel=0.75"]) == (
+        ("biased against israel", 0.75),
+    )
+    with pytest.raises(ValueError, match="positive and finite"):
+        parse_multipliers(["biased against israel=0"])
+
+
+def test_saved_model_applies_configured_threshold(tmp_path) -> None:
+    input_path = tmp_path / "modeling_table_with_splits.parquet"
+    sample_table().to_parquet(input_path, index=False)
+    config = BaselineConfig(
+        task="propaganda",
+        min_df=1,
+        c_values=(1.0,),
+        ngram_ranges=((1, 1),),
+        class_weight_power=0.5,
+        class_weight_multipliers=(("propaganda", 0.75),),
+        min_class_probabilities=(("propaganda", 1.0),),
+    )
+    result = run_baseline_experiment(
+        input_path=input_path,
+        output_root=tmp_path / "artifacts",
+        config=config,
+    )
+    run_config = json.loads((result.output_dir / "run_config.json").read_text())
+    assert run_config["class_weight_power"] == 0.5
+    assert run_config["class_weight_multipliers"] == [["propaganda", 0.75]]
+    assert run_config["effective_class_weight"] is not None
+    assert run_config["min_class_probabilities"] == [["propaganda", 1.0]]
+    selection = pd.read_csv(result.output_dir / "selection_results.csv")
+    assert "validation_accuracy" in selection.columns
+
+    test = prepare_task_frame(sample_table(), config).loc[lambda x: x.split.eq("test")]
+    saved_model = joblib.load(result.output_dir / "model.joblib")
+    predictions = pd.read_csv(result.output_dir / "test_predictions.csv")
+    assert saved_model.predict(test.model_text).tolist() == predictions.predicted_label.tolist()
+    assert "predicted_class_probability" in predictions.columns
+    assert set(predictions.predicted_label).issubset({"propaganda", "not propaganda"})
