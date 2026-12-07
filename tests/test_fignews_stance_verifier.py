@@ -3,9 +3,11 @@
 import numpy as np
 import pandas as pd
 import pytest
+import json
 
 from scripts.fignews.evaluate_stance_verifier import LABELS, adjust, load_verifier
 from scripts.fignews.prepare_stance_review import load_bias_rows, train_queue, validation_queue
+from scripts.fignews.parse_stance_responses import parse_responses
 
 
 def fixture_rows(tmp_path):
@@ -84,3 +86,42 @@ def test_verifier_requires_exact_publisher_evidence_and_can_change_decision(tmp_
     verifier.to_csv(verifier_path, index=False)
     with pytest.raises(ValueError, match="absent from post text"):
         load_verifier(verifier_path, pred)
+
+
+def test_neutral_reporting_has_no_target_or_evidence(tmp_path):
+    pred = pd.DataFrame({
+        "post_key": ["a"],
+        "text": ["The ministers met on Tuesday."],
+        "english_mt": ["The ministers met on Tuesday."],
+    })
+    verifier = pd.DataFrame({
+        "post_key": ["a"], "voice": ["neutral"], "target": ["none"],
+        "evidence_span": [""], "confidence": [0.9],
+    })
+    path = tmp_path / "verifier.csv"
+    verifier.to_csv(path, index=False)
+    checked = load_verifier(path, pred)
+    base = np.array([[0.0, 0.6, 0.0, 0.0, 0.4]])
+    adjusted = adjust(base, checked, strength=2.0, min_confidence=0.8)
+    assert LABELS[adjusted.argmax(axis=1)[0]] == "unbiased"
+    verifier.loc[0, "evidence_span"] = "The ministers"
+    verifier.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="needs target=none and no evidence"):
+        load_verifier(path, pred)
+
+
+def test_raw_response_parser_rejects_malformed_json_and_invalid_voice():
+    blind = pd.DataFrame({
+        "post_key": ["a"], "text": ["The ministers met."],
+        "english_mt": ["The ministers met."],
+    })
+    valid = {"post_key": "a", "voice": "neutral", "target": "none", "evidence_span": "", "confidence": 0.9}
+    raw = pd.DataFrame({"post_key": ["a"], "response": [json.dumps(valid)]})
+    assert parse_responses(raw, blind).voice.tolist() == ["neutral"]
+    valid["voice"] = "publisher"
+    raw.loc[0, "response"] = json.dumps(valid)
+    with pytest.raises(ValueError, match="publisher needs named target"):
+        parse_responses(raw, blind)
+    raw.loc[0, "response"] = '{"broken":'
+    with pytest.raises(ValueError, match="invalid responses"):
+        parse_responses(raw, blind)

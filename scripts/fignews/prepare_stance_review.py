@@ -25,8 +25,8 @@ LABELS = (
     "unbiased",
 )
 REVIEW_COLUMNS = (
-    "review_voice",  # publisher | attributed | mixed | unclear
-    "review_evidence_span",  # exact words in the original post, if any
+    "review_voice",  # publisher | attributed | neutral | mixed | unclear
+    "review_evidence_span",  # exact words in the original or translated post, if any
     "review_target",  # israel | palestine | both | others | none | unclear
     "review_bias_label",  # one of LABELS | unclear
     "review_translation_ok",  # yes | no | unsure

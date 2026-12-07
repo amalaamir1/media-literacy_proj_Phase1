@@ -27,7 +27,7 @@ TARGET_LABEL = {
     "both": "biased against both palestine and israel",
     "others": "biased against others",
 }
-VOICES = {"publisher", "attributed", "mixed", "unclear"}
+VOICES = {"publisher", "attributed", "neutral", "mixed", "unclear"}
 TARGETS = set(TARGET_LABEL) | {"none", "unclear"}
 STRENGTHS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0)
 
@@ -101,6 +101,9 @@ def load_verifier(path: Path, pred: pd.DataFrame) -> pd.DataFrame:
                 raise ValueError(f"Publisher stance needs a target and evidence span: {row.post_key}")
             if span.casefold() not in str(row.text).casefold() and span.casefold() not in str(row.english_mt).casefold():
                 raise ValueError(f"Evidence span is absent from post text: {row.post_key}")
+        elif row.voice in {"neutral", "attributed"}:
+            if row.target != "none" or str(row.evidence_span).strip():
+                raise ValueError(f"Neutral/attributed post needs target=none and no evidence span: {row.post_key}")
     return verifier.drop(columns=["text", "english_mt"])
 
 
@@ -112,7 +115,7 @@ def adjust(scores: np.ndarray, verifier: pd.DataFrame, strength: float, min_conf
             continue
         if row.voice == "publisher":
             adjusted[i, label_index[TARGET_LABEL[row.target]]] += strength * row.confidence
-        elif row.voice == "attributed" and row.target == "none":
+        elif row.voice in {"attributed", "neutral"}:
             adjusted[i, label_index["unbiased"]] += strength * row.confidence
     adjusted -= adjusted.max(axis=1, keepdims=True)
     adjusted = np.exp(adjusted)

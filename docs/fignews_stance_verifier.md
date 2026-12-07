@@ -15,14 +15,14 @@ For each post, record:
 
 | Field | Allowed values | Meaning |
 | --- | --- | --- |
-| `review_voice` | `publisher`, `attributed`, `mixed`, `unclear` | Whose evaluative framing is present? |
+| `review_voice` | `publisher`, `attributed`, `neutral`, `mixed`, `unclear` | Whose evaluative framing is present? |
 | `review_evidence_span` | Exact words from original or translated post | Words that support the publisher's stance; blank if none |
 | `review_target` | `israel`, `palestine`, `both`, `others`, `none`, `unclear` | Target of the publisher's framing |
 | `review_bias_label` | FIGNEWS label or `unclear` | Human review decision under the agreed rubric |
 | `review_translation_ok` | `yes`, `no`, `unsure` | Whether English translation preserves the original meaning |
 | `review_notes`, `reviewer_id` | Free text | Disagreements and provenance |
 
-Treat casualty counts, legal proceedings, protests, and attributed allegations as content to inspect, not as automatic evidence for either bias label. If the publisher adds its own loaded description, capture the exact words. If it only reports another speaker's claim, mark `attributed`; if it both reports and editorializes, mark `mixed`. Preserve the original consensus label even when a reviewer disagrees.
+Treat casualty counts, legal proceedings, protests, and attributed allegations as content to inspect, not as automatic evidence for either bias label. If the publisher adds its own loaded description, capture the exact words. Mark plain factual reporting `neutral`; mark a reported evaluative claim with no publisher endorsement `attributed`. If the post both reports and editorializes, mark `mixed`. Preserve the original consensus label even when a reviewer disagrees.
 
 ## Split-safe preparation
 
@@ -63,13 +63,28 @@ post_key,voice,target,evidence_span,confidence
 Definitions:
 
 - `publisher`: the post itself asserts evaluative framing. `target` must be one of `israel`, `palestine`, `both`, or `others`, and `evidence_span` must be an exact excerpt from the post.
-- `attributed`: the evaluative claim is only reported or quoted, with no clear publisher endorsement. Set `target=none` and leave `evidence_span` blank.
+- `neutral`: straightforward event reporting without clear evaluative framing. Set `target=none` and leave `evidence_span` blank.
+- `attributed`: an evaluative claim is only reported or quoted, with no clear publisher endorsement. Set `target=none` and leave `evidence_span` blank.
 - `mixed`: both attribution and publisher framing, but they cannot be cleanly separated. The current fusion experiment leaves the blend prediction unchanged.
 - `unclear`: insufficient evidence. The current fusion experiment leaves the blend prediction unchanged.
 - `confidence`: number from 0 to 1 representing confidence in the voice and target decision, not confidence that the claim is factually true.
 
 Do not show consensus labels or blend predictions to the verifier. Require an exact publisher evidence span so its decision can be audited.
 The [prototype verifier prompt](fignews_verifier_prompt.md) states these rules for an instruction model.
+Before running the full batch, save a small `ai_query` pilot as a CSV with
+`post_key,response` columns and validate it:
+
+```bash
+python scripts/fignews/parse_stance_responses.py \
+  --raw /Volumes/media_literacy/fignews/pipeline_files/stance_review/run_01/pilot_raw.csv \
+  --blind-inputs /Volumes/media_literacy/fignews/pipeline_files/stance_review/run_01/validation_blind_inputs.csv \
+  --output /Volumes/media_literacy/fignews/pipeline_files/stance_review/run_01/pilot_verifier.csv \
+  --expected-count 5
+```
+
+The parser rejects invalid JSON, unsupported voice/target pairs, and publisher
+evidence not present in the post. For the full run, pass `--expected-count 1558`
+and save to `validation_verifier.csv`.
 
 Once the verifier has processed **all** accepted validation rows and the full blend `validation_predictions.csv` is available, evaluate a grid of bounded log-probability adjustments:
 
@@ -83,6 +98,6 @@ python scripts/fignews/evaluate_stance_verifier.py \
   --output-dir /Volumes/media_literacy/fignews/pipeline_files/stance_review/verifier_eval_01
 ```
 
-At confidence at least 0.8, the experiment adds a tunable log-score to the verifier's supported class: the identified target for `publisher`, or `unbiased` for `attributed`. It then normalizes probabilities and compares strengths 0, 0.5, 1, 1.5, 2, and 3 on the full validation set. Strength 0 is the existing blend. Report accuracy, macro F1, Israel precision/recall/F1, false positives, false negatives, and changed predictions. If no strength improves the chosen metric, keep the original blend.
+At confidence at least 0.8, the experiment adds a tunable log-score to the verifier's supported class: the identified target for `publisher`, or `unbiased` for `attributed` or `neutral`. It then normalizes probabilities and compares strengths 0, 0.5, 1, 1.5, 2, and 3 on the full validation set. Strength 0 is the existing blend. Report accuracy, macro F1, Israel precision/recall/F1, false positives, false negatives, and changed predictions. If no strength improves the chosen metric, keep the original blend.
 
 This is a diagnostic prototype. It does not replace supervised training or prove that the verifier understands framing. Human review of a balanced sample and an untouched test evaluation are required before adopting a revised detector. Validation posts cannot be used to train the verifier while this validation score is being reported.
