@@ -186,6 +186,13 @@ examples. Evaluation artifacts therefore include both taxonomy-wide macro F1
 and observed-support macro F1. Saved maximum class probabilities are
 uncalibrated and must not be presented as user confidence.
 
+## Evidence-aware bias experiment
+
+The [stance verifier experiment](docs/fignews_stance_verifier.md) prepares
+split-safe review queues and evaluates whether a structured attribution and
+evidence pass improves the existing five-class blend. It does not change the
+FIGNEWS consensus labels or the frozen split manifest.
+
 ## Data contracts
 
 - The FIGNEWS 2024 release headers are checked exactly.
